@@ -64,13 +64,78 @@ ATTR_POP_LF __cilkrts_iteration_return __cilkrts_loop_frame_next(__cilkrts_inner
     return SUCCESS_ITERATION;
 }
 
-/* We handle both types of loops with the same function.
- * - If exclusive, we execute [0, count) in chunks of [i, i + grainsize), always incrementing i by grainsize.
- *   We execute a remainder chunk if any iterations are left.
- * - If inclusive, we first execute [0, count) like above by executing chunks [i, i + grainsize - 1].
- *   After that, we're always left with a remainder (even if count is perfectly divisible by grainsize)
- *   Worst case, the remainder chunk could have been executed by the last iteration as it might have grainsize iterations,
- *   but we avoid integer overflow issues that would arise if we artificially incremented count by 1 in the beginning.
+/* Chunking policy "stride" (lf-policy/stride): the loop frame's start and end count iterations, not chunks, and a
+ * claim moves start by the grainsize. The last claim of a loop frame, the one that would move start past end, runs the
+ * partial chunk [start, end) instead. A thief splits [start, end) at its midpoint in iterations (see split_loop_frame),
+ * so each stolen piece ends with its own partial chunk. There is no separate remainder chunk.
+ * Assumes start + grainsize does not overflow (iteration counts below 2^64 - 2^32).
+ */
+
+// The first chunk of an inner loop frame, before the loop frame is pushed on the deque (no thief can see it yet).
+static inline __attribute__((always_inline)) __cilkrts_iteration_return
+grab_first_chunk(__cilkrts_inner_loop_frame *lf, __cilkrts_loop_frame *pLoopFrame, unsigned int grainsize,
+                 uint64_t *lo, uint64_t *hi) {
+    CILK_ASSERT(__cilkrts_is_inner_loop(&lf->sf));
+    CILK_ASSERT(__cilkrts_is_loop(&pLoopFrame->sf));
+    CILK_ASSERT(pLoopFrame == lf->parentLF);
+    CILK_ASSERT((lf->sf.flags & CILK_FRAME_DETACHED) == 0);
+
+    uint64_t start = pLoopFrame->start, end = pLoopFrame->end;
+    if (start >= end)
+        return FAIL_ITERATION;
+    *lo = start;
+    if (end - start <= grainsize) {
+        pLoopFrame->start = *hi = end;
+        return SUCCESS_LAST_ITERATION;
+    }
+    pLoopFrame->start = *hi = start + grainsize;
+    return SUCCESS_ITERATION;
+}
+
+// The THESE protocol of __cilkrts_loop_frame_next, with start moved by the grainsize. On a conflict with a thief (start
+// moved past end), the deque lock decides: if iterations [old start, end) are left, they are the last (partial) chunk.
+static ATTR_POP_LF __cilkrts_iteration_return
+loop_frame_next_chunk(__cilkrts_inner_loop_frame *lf, __cilkrts_loop_frame *pLoopFrame, unsigned int grainsize,
+                      uint64_t *lo, uint64_t *hi) {
+    __cilkrts_worker *w = get_worker_from_stack(&lf->sf);
+    CILK_ASSERT(CHECK_CILK_FRAME_MAGIC(w->g, &lf->sf));
+    CILK_ASSERT(w == __cilkrts_get_tls_worker());
+    CILK_ASSERT(lf->sf.flags & CILK_FRAME_DETACHED);
+    CILK_ASSERT(lf->parentLF == pLoopFrame);
+    CILK_ASSERT(w->tail == w->l->shadow_stack || *(w->tail - 1) == &pLoopFrame->sf);
+
+    // we just need to make sure that the load of end happens after store of start
+    uint64_t start = __atomic_load_n(&pLoopFrame->start, __ATOMIC_RELAXED);
+    uint64_t next = start + grainsize;
+    __atomic_store_n(&pLoopFrame->start, next, __ATOMIC_SEQ_CST);
+
+    if (__builtin_expect(next > __atomic_load_n(&pLoopFrame->end, __ATOMIC_SEQ_CST), 0)) {
+        ReadyDeque *deques = w->g->deques;
+        worker_id self = w->self;
+        deque_lock_self(deques, self);
+        // exclusive access now: a thief splits only while holding our deque lock
+        uint64_t end = pLoopFrame->end;
+        if (next > end) {
+            if (start < end) { // the partial chunk [start, end) is left: take it, it is the last one
+                pLoopFrame->start = end;
+                deque_unlock_self(deques, self);
+                *lo = start, *hi = end;
+                return SUCCESS_LAST_ITERATION;
+            }
+            pLoopFrame->start = start;
+            deque_unlock_self(deques, self);
+            return FAIL_ITERATION;
+        }
+        deque_unlock_self(deques, self);
+    }
+
+    *lo = start, *hi = next;
+    return SUCCESS_ITERATION;
+}
+
+/* We handle both types of loops with the same function: the loop frame covers the iterations [0, count + inclusive),
+ * claimed in chunks of grainsize iterations (see loop_frame_next_chunk), and body gets [lo, hi - inclusive] for an
+ * inclusive loop. An inclusive loop up to the maximum value would overflow count + inclusive.
  */
 
 // we cannot inline this function because of local variables
@@ -80,25 +145,22 @@ __cilkrts_cilk_loop_helper64(void *data, __cilk_abi_f64_t body, unsigned int gra
     // We are entered after the setjmp in cilk_for_loop_*, so this is the loop frame
     // we are resumed in; it does not change while we run.
     __cilkrts_loop_frame *parent = (__cilkrts_loop_frame *)__cilkrts_current_fh->current_stack_frame;
-    uint64_t i;
+    uint64_t lo, hi;
     __cilkrts_inner_loop_frame inner_lf;
     __cilkrts_enter_inner_loop_frame(&inner_lf, parent);
 
-    __cilkrts_iteration_return status = __cilkrts_grab_first_iteration(&inner_lf, parent, &i);
-    i *= grainsize;
+    __cilkrts_iteration_return status = grab_first_chunk(&inner_lf, parent, grainsize, &lo, &hi);
     if (status == SUCCESS_ITERATION) {
         __cilkrts_detach(&inner_lf.sf, &parent->sf); // push the parent loop_frame to the deque
 
         do {
-            CILK_ASSERT(i + grainsize == parent->start * grainsize);
-            body(data, i, i + grainsize - inclusive);
-            status = __cilkrts_loop_frame_next(&inner_lf, parent);
-            i += grainsize;
+            body(data, lo, hi - inclusive);
+            status = loop_frame_next_chunk(&inner_lf, parent, grainsize, &lo, &hi);
         } while (status == SUCCESS_ITERATION);
     }
 
     if (status == SUCCESS_LAST_ITERATION) {
-        body(data, i, i + grainsize - inclusive);
+        body(data, lo, hi - inclusive);
     }
 
     // local loop frame might have been modified if we have a nested loop inside loop body
@@ -141,56 +203,9 @@ static void cilk_for_loop_64(__cilk_abi_f64_t body, void *data, uint64_t end, un
     CILK_ASSERT(__cilkrts_need_to_cilkify || local_lf() == &lf);
 }
 
-__attribute__((noinline))
-static void cilk_for_loop_helper_64(__cilk_abi_f64_t body, void *data, uint64_t end, unsigned int grain, int inclusive,
-                                         __cilkrts_stack_frame *parent) {
-    __cilkrts_stack_frame sf;
-    // the helper only calls cilk_for_loop, which sets up its own frame
-    __cilkrts_enter_frame_helper(&sf, parent, /* spawner */ false);
-    __cilkrts_detach(&sf, parent);
-    cilk_for_loop_64(body, data, end, grain, inclusive);
-    __cilk_helper_epilogue(&sf, parent, /* spawner */ false);
-}
-
 static void cilk_for_impl_64(__cilk_abi_f64_t body, void *data, uint64_t count, unsigned int grain, int inclusive) {
-    uint64_t end, rem;
-
-    if (grain == 1) {
-        end = count;
-        rem = 0;
-    } else if (((grain - 1) & grain) == 0) { // power of 2 grainsize
-        end = count >> __builtin_ctz(grain); // trailing zeroes intrinsic
-        rem = count & (grain - 1);
-    } else {
-        end = count / grain, rem = count % grain;
-    }
-
-    // sanity check
-    CILK_ASSERT(end == count / grain);
-    CILK_ASSERT(rem == count % grain);
-
-    // if inclusive, remainder always contains at least an iteration
-    if (rem == 0 && !inclusive) {
-        // no remainder to spawn
-        return cilk_for_loop_64(body, data, end, grain, inclusive);
-    }
-
-    // spawn the body, continue with the remainder
-    FORCE_VAR_SIZED_FRAME();
-    __cilkrts_stack_frame sf;
-    __cilkrts_enter_frame(&sf);
-
-    // cilk_spawn cilk_for_loop_64(body, data, end, grain, inclusive);
-    if(!__cilk_prepare_spawn(&sf)) {
-        cilk_for_loop_helper_64(body, data, end, grain, inclusive, &sf);
-    }
-
-    // remainder is the continuation
-    body(data, count - rem, count);
-
-    // cilk_sync
-    __cilk_sync_nothrow(&sf);
-    __cilk_parent_epilogue(&sf);
+    // no remainder: the last claim of each loop frame takes the partial chunk
+    cilk_for_loop_64(body, data, (uint64_t) count + inclusive, grain, inclusive);
 }
 
 /**
@@ -204,25 +219,22 @@ __cilkrts_cilk_loop_helper32(void *data, __cilk_abi_f32_t body, unsigned int gra
     // We are entered after the setjmp in cilk_for_loop_*, so this is the loop frame
     // we are resumed in; it does not change while we run.
     __cilkrts_loop_frame *parent = (__cilkrts_loop_frame *)__cilkrts_current_fh->current_stack_frame;
-    uint64_t i;
+    uint64_t lo, hi;
     __cilkrts_inner_loop_frame inner_lf;
     __cilkrts_enter_inner_loop_frame(&inner_lf, parent);
 
-    __cilkrts_iteration_return status = __cilkrts_grab_first_iteration(&inner_lf, parent, &i);
-    i *= grainsize;
+    __cilkrts_iteration_return status = grab_first_chunk(&inner_lf, parent, grainsize, &lo, &hi);
     if (status == SUCCESS_ITERATION) {
         __cilkrts_detach(&inner_lf.sf, &parent->sf); // push the parent loop_frame to the deque
 
         do {
-            CILK_ASSERT(i + grainsize == parent->start * grainsize);
-            body(data, i, i + grainsize - inclusive);
-            status = __cilkrts_loop_frame_next(&inner_lf, parent);
-            i += grainsize;
+            body(data, lo, hi - inclusive);
+            status = loop_frame_next_chunk(&inner_lf, parent, grainsize, &lo, &hi);
         } while (status == SUCCESS_ITERATION);
     }
 
     if (status == SUCCESS_LAST_ITERATION) {
-        body(data, i, i + grainsize - inclusive);
+        body(data, lo, hi - inclusive);
     }
 
     // local loop frame might have been modified if we have a nested loop inside loop body
@@ -235,7 +247,7 @@ __cilkrts_cilk_loop_helper32(void *data, __cilk_abi_f32_t body, unsigned int gra
         __cilk_helper_epilogue(&inner_lf.sf, &parent->sf, /* spawner */ false);
 }
 
-static void cilk_for_loop_32(__cilk_abi_f32_t body, void *data, uint32_t end, unsigned int grain, int inclusive) {
+static void cilk_for_loop_32(__cilk_abi_f32_t body, void *data, uint64_t end, unsigned int grain, int inclusive) {
     FORCE_VAR_SIZED_FRAME();
     __cilkrts_loop_frame lf;
     __cilkrts_enter_loop_frame(&lf, 0, end);
@@ -265,55 +277,7 @@ static void cilk_for_loop_32(__cilk_abi_f32_t body, void *data, uint32_t end, un
     CILK_ASSERT(__cilkrts_need_to_cilkify || local_lf() == &lf);
 }
 
-__attribute__((noinline))
-static void cilk_for_loop_helper_32(__cilk_abi_f32_t body, void *data, uint32_t end, unsigned int grain, int inclusive,
-                                         __cilkrts_stack_frame *parent) {
-    __cilkrts_stack_frame sf;
-    // the helper only calls cilk_for_loop, which sets up its own frame
-    __cilkrts_enter_frame_helper(&sf, parent, /* spawner */ false);
-    __cilkrts_detach(&sf, parent);
-    cilk_for_loop_32(body, data, end, grain, inclusive);
-    __cilk_helper_epilogue(&sf, parent, /* spawner */ false);
-}
-
-
 static void cilk_for_impl_32(__cilk_abi_f32_t body, void *data, uint32_t count, unsigned int grain, int inclusive) {
-    uint32_t end, rem;
-
-    if (grain == 1) {
-        end = count;
-        rem = 0;
-    } else if (((grain - 1) & grain) == 0) { // power of 2 grainsize
-        end = count >> __builtin_ctz(grain); // trailing zeroes intrinsic
-        rem = count & (grain - 1);
-    } else {
-        end = count / grain, rem = count % grain;
-    }
-
-    // sanity check
-    CILK_ASSERT(end == count / grain);
-    CILK_ASSERT(rem == count % grain);
-
-    // if inclusive, remainder always contains at least an iteration
-    if (rem == 0 && !inclusive) {
-        // no remainder to spawn
-        return cilk_for_loop_32(body, data, end, grain, inclusive);
-    }
-
-    // spawn the body, continue with the remainder
-    FORCE_VAR_SIZED_FRAME();
-    __cilkrts_stack_frame sf;
-    __cilkrts_enter_frame(&sf);
-
-    // cilk_spawn cilk_for_loop_32(body, data, end, grain, inclusive);
-    if(!__cilk_prepare_spawn(&sf)) {
-        cilk_for_loop_helper_32(body, data, end, grain, inclusive, &sf);
-    }
-
-    // remainder is the continuation
-    body(data, count - rem, count);
-
-    // cilk_sync
-    __cilk_sync_nothrow(&sf);
-    __cilk_parent_epilogue(&sf);
+    // no remainder: the last claim of each loop frame takes the partial chunk
+    cilk_for_loop_32(body, data, (uint64_t) count + inclusive, grain, inclusive);
 }
