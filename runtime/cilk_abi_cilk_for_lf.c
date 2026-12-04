@@ -68,9 +68,32 @@ ATTR_POP_LF __cilkrts_iteration_return __cilkrts_loop_frame_next(__cilkrts_inner
  * count + inclusive iterations = q * grainsize + rem. The uneven chunk [0, rem) comes first, then the loop frame's q
  * chunks [rem + k * grainsize, rem + (k + 1) * grainsize); body gets [lo, hi - inclusive] for an inclusive loop. The
  * remainder is run only by the first entry into the loop (the setjmp in cilk_for_loop_* returns 0), not by a thief that
- * resumes a split of the loop frame, and only after the loop frame is pushed, so its chunks can be stolen meanwhile.
+ * resumes a split of the loop frame. It runs alone: the first entry takes [0, rem) as its first chunk without claiming
+ * one of the loop frame's chunks (grab_first_chunk) and pushes the loop frame before running it, so all q chunks,
+ * chunk 0 included, can be stolen meanwhile. (lf-policy/first claims chunk 0 first and runs the remainder and chunk 0
+ * in series.)
  * There is no separately spawned remainder.
  */
+
+// __cilkrts_grab_first_iteration for this policy, returning the first chunk as [*i, *j) (called before the loop frame is
+// pushed, so start and end are read and written plainly): on the first entry of a loop with a remainder, the remainder
+// [0, rem), without claiming a chunk of the loop frame; otherwise it claims the next chunk. SUCCESS_ITERATION if the loop
+// frame has chunks left (push it), SUCCESS_LAST_ITERATION if [*i, *j) is the last work, FAIL_ITERATION if there is none.
+// The next chunk after [*i, *j) is always [*j, *j + grainsize): a first entry starts at chunk 0, which begins at rem.
+static inline __attribute__((always_inline)) __cilkrts_iteration_return
+grab_first_chunk(__cilkrts_loop_frame *parent, int first, uint64_t rem, unsigned int grainsize, uint64_t *i, uint64_t *j) {
+    uint64_t start = parent->start, end = parent->end;
+    if (first && rem) {
+        CILK_ASSERT(start == 0);
+        *i = 0, *j = rem;
+        return start < end ? SUCCESS_ITERATION : SUCCESS_LAST_ITERATION;
+    }
+    if (start >= end)
+        return FAIL_ITERATION;
+    parent->start = start + 1;
+    *i = rem + start * grainsize, *j = *i + grainsize;
+    return start + 1 < end ? SUCCESS_ITERATION : SUCCESS_LAST_ITERATION;
+}
 
 // we cannot inline this function because of local variables
 static void __attribute__ ((noinline))
@@ -80,31 +103,23 @@ __cilkrts_cilk_loop_helper64(void *data, __cilk_abi_f64_t body, uint64_t rem, in
     // We are entered after the setjmp in cilk_for_loop_*, so this is the loop frame
     // we are resumed in; it does not change while we run.
     __cilkrts_loop_frame *parent = (__cilkrts_loop_frame *)__cilkrts_current_fh->current_stack_frame;
-    uint64_t i;
+    uint64_t i, j; // the chunk to run, [i, j)
     __cilkrts_inner_loop_frame inner_lf;
     __cilkrts_enter_inner_loop_frame(&inner_lf, parent);
 
-    __cilkrts_iteration_return status = __cilkrts_grab_first_iteration(&inner_lf, parent, &i);
-    i = i * grainsize + rem; // chunks start after the remainder [0, rem)
+    __cilkrts_iteration_return status = grab_first_chunk(parent, first, rem, grainsize, &i, &j);
     if (status == SUCCESS_ITERATION) {
         __cilkrts_detach(&inner_lf.sf, &parent->sf); // push the parent loop_frame to the deque
-        // the remainder, while the loop frame's chunks can already be stolen
-        if (first && rem)
-            body(data, 0, rem - inclusive);
 
         do {
-            CILK_ASSERT(i + grainsize == parent->start * grainsize + rem);
-            body(data, i, i + grainsize - inclusive);
+            body(data, i, j - inclusive);
             status = __cilkrts_loop_frame_next(&inner_lf, parent);
-            i += grainsize;
+            i = j, j += grainsize;
         } while (status == SUCCESS_ITERATION);
-    } else if (first && rem) {
-        // at most one chunk, so the loop frame was not pushed: just run the remainder before it
-        body(data, 0, rem - inclusive);
     }
 
     if (status == SUCCESS_LAST_ITERATION) {
-        body(data, i, i + grainsize - inclusive);
+        body(data, i, j - inclusive);
     }
 
     // local loop frame might have been modified if we have a nested loop inside loop body
@@ -192,31 +207,23 @@ __cilkrts_cilk_loop_helper32(void *data, __cilk_abi_f32_t body, uint32_t rem, in
     // We are entered after the setjmp in cilk_for_loop_*, so this is the loop frame
     // we are resumed in; it does not change while we run.
     __cilkrts_loop_frame *parent = (__cilkrts_loop_frame *)__cilkrts_current_fh->current_stack_frame;
-    uint64_t i;
+    uint64_t i, j; // the chunk to run, [i, j)
     __cilkrts_inner_loop_frame inner_lf;
     __cilkrts_enter_inner_loop_frame(&inner_lf, parent);
 
-    __cilkrts_iteration_return status = __cilkrts_grab_first_iteration(&inner_lf, parent, &i);
-    i = i * grainsize + rem; // chunks start after the remainder [0, rem)
+    __cilkrts_iteration_return status = grab_first_chunk(parent, first, rem, grainsize, &i, &j);
     if (status == SUCCESS_ITERATION) {
         __cilkrts_detach(&inner_lf.sf, &parent->sf); // push the parent loop_frame to the deque
-        // the remainder, while the loop frame's chunks can already be stolen
-        if (first && rem)
-            body(data, 0, rem - inclusive);
 
         do {
-            CILK_ASSERT(i + grainsize == parent->start * grainsize + rem);
-            body(data, i, i + grainsize - inclusive);
+            body(data, i, j - inclusive);
             status = __cilkrts_loop_frame_next(&inner_lf, parent);
-            i += grainsize;
+            i = j, j += grainsize;
         } while (status == SUCCESS_ITERATION);
-    } else if (first && rem) {
-        // at most one chunk, so the loop frame was not pushed: just run the remainder before it
-        body(data, 0, rem - inclusive);
     }
 
     if (status == SUCCESS_LAST_ITERATION) {
-        body(data, i, i + grainsize - inclusive);
+        body(data, i, j - inclusive);
     }
 
     // local loop frame might have been modified if we have a nested loop inside loop body
