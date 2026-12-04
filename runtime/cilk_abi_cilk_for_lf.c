@@ -64,18 +64,29 @@ ATTR_POP_LF __cilkrts_iteration_return __cilkrts_loop_frame_next(__cilkrts_inner
     return SUCCESS_ITERATION;
 }
 
-/* We handle both types of loops with the same function.
+/* Chunking policy "ceil" (lf-policy/ceil). We handle both types of loops with the same function.
  * - If exclusive, we execute [0, count) in chunks of [i, i + grainsize), always incrementing i by grainsize.
- *   We execute a remainder chunk if any iterations are left.
- * - If inclusive, we first execute [0, count) like above by executing chunks [i, i + grainsize - 1].
- *   After that, we're always left with a remainder (even if count is perfectly divisible by grainsize)
- *   Worst case, the remainder chunk could have been executed by the last iteration as it might have grainsize iterations,
- *   but we avoid integer overflow issues that would arise if we artificially incremented count by 1 in the beginning.
+ * - If inclusive, we execute [0, count] in chunks of [i, i + grainsize - 1].
+ * The loop frame covers ceil(iterations / grainsize) chunks, and the last chunk is clamped to count, so a count that is
+ * not divisible by grainsize needs no separate remainder chunk (which the base policy runs in the continuation of a
+ * spawned loop: the first thief of every loop then steals the tiny remainder instead of half the loop, plus a join).
  */
+
+// Upper bound passed to body for the chunk starting at i: i + grainsize (exclusive) or i + grainsize - 1 (inclusive),
+// clamped to count for the last chunk. Written as a comparison of count - i so that i + grainsize cannot overflow.
+static inline __attribute__((always_inline)) uint64_t
+chunk_hi64(uint64_t i, uint64_t count, unsigned int grainsize, int inclusive) {
+    return count - i < grainsize - inclusive ? count : i + grainsize - inclusive;
+}
+
+static inline __attribute__((always_inline)) uint32_t
+chunk_hi32(uint32_t i, uint32_t count, unsigned int grainsize, int inclusive) {
+    return count - i < grainsize - inclusive ? count : i + grainsize - inclusive;
+}
 
 // we cannot inline this function because of local variables
 static void __attribute__ ((noinline))
-__cilkrts_cilk_loop_helper64(void *data, __cilk_abi_f64_t body, unsigned int grainsize, int inclusive) {
+__cilkrts_cilk_loop_helper64(void *data, __cilk_abi_f64_t body, uint64_t count, unsigned int grainsize, int inclusive) {
     FORCE_VAR_SIZED_FRAME();
     // We are entered after the setjmp in cilk_for_loop_*, so this is the loop frame
     // we are resumed in; it does not change while we run.
@@ -91,14 +102,14 @@ __cilkrts_cilk_loop_helper64(void *data, __cilk_abi_f64_t body, unsigned int gra
 
         do {
             CILK_ASSERT(i + grainsize == parent->start * grainsize);
-            body(data, i, i + grainsize - inclusive);
+            body(data, i, chunk_hi64(i, count, grainsize, inclusive));
             status = __cilkrts_loop_frame_next(&inner_lf, parent);
             i += grainsize;
         } while (status == SUCCESS_ITERATION);
     }
 
     if (status == SUCCESS_LAST_ITERATION) {
-        body(data, i, i + grainsize - inclusive);
+        body(data, i, chunk_hi64(i, count, grainsize, inclusive));
     }
 
     // local loop frame might have been modified if we have a nested loop inside loop body
@@ -111,7 +122,7 @@ __cilkrts_cilk_loop_helper64(void *data, __cilk_abi_f64_t body, unsigned int gra
         __cilk_helper_epilogue(&inner_lf.sf, &parent->sf, /* spawner */ false);
 }
 
-static void cilk_for_loop_64(__cilk_abi_f64_t body, void *data, uint64_t end, unsigned int grain, int inclusive) {
+static void cilk_for_loop_64(__cilk_abi_f64_t body, void *data, uint64_t end, uint64_t count, unsigned int grain, int inclusive) {
     FORCE_VAR_SIZED_FRAME();
     __cilkrts_loop_frame lf;
     __cilkrts_enter_loop_frame(&lf, 0, end);
@@ -121,7 +132,7 @@ static void cilk_for_loop_64(__cilk_abi_f64_t body, void *data, uint64_t end, un
     // Contains the setjmp. We continue to the loop helper in both setjmp cases.
     __cilk_prepare_spawn(&lf.sf);
 
-    __cilkrts_cilk_loop_helper64(data, body, grain, inclusive);
+    __cilkrts_cilk_loop_helper64(data, body, count, grain, inclusive);
 
     CILK_ASSERT(local_lf()->start == local_lf()->end);
 
@@ -141,56 +152,27 @@ static void cilk_for_loop_64(__cilk_abi_f64_t body, void *data, uint64_t end, un
     CILK_ASSERT(__cilkrts_need_to_cilkify || local_lf() == &lf);
 }
 
-__attribute__((noinline))
-static void cilk_for_loop_helper_64(__cilk_abi_f64_t body, void *data, uint64_t end, unsigned int grain, int inclusive,
-                                         __cilkrts_stack_frame *parent) {
-    __cilkrts_stack_frame sf;
-    // the helper only calls cilk_for_loop, which sets up its own frame
-    __cilkrts_enter_frame_helper(&sf, parent, /* spawner */ false);
-    __cilkrts_detach(&sf, parent);
-    cilk_for_loop_64(body, data, end, grain, inclusive);
-    __cilk_helper_epilogue(&sf, parent, /* spawner */ false);
-}
-
 static void cilk_for_impl_64(__cilk_abi_f64_t body, void *data, uint64_t count, unsigned int grain, int inclusive) {
-    uint64_t end, rem;
+    // count = q * grain + r with r < grain. The loop has count + inclusive iterations, hence
+    // ceil((count + inclusive) / grain) = q + (r + inclusive > 0) chunks; computed this way because count + inclusive
+    // overflows for an inclusive loop up to the maximum value.
+    uint64_t q, r;
 
     if (grain == 1) {
-        end = count;
-        rem = 0;
+        q = count;
+        r = 0;
     } else if (((grain - 1) & grain) == 0) { // power of 2 grainsize
-        end = count >> __builtin_ctz(grain); // trailing zeroes intrinsic
-        rem = count & (grain - 1);
+        q = count >> __builtin_ctz(grain); // trailing zeroes intrinsic
+        r = count & (grain - 1);
     } else {
-        end = count / grain, rem = count % grain;
+        q = count / grain, r = count % grain;
     }
 
     // sanity check
-    CILK_ASSERT(end == count / grain);
-    CILK_ASSERT(rem == count % grain);
+    CILK_ASSERT(q == count / grain);
+    CILK_ASSERT(r == count % grain);
 
-    // if inclusive, remainder always contains at least an iteration
-    if (rem == 0 && !inclusive) {
-        // no remainder to spawn
-        return cilk_for_loop_64(body, data, end, grain, inclusive);
-    }
-
-    // spawn the body, continue with the remainder
-    FORCE_VAR_SIZED_FRAME();
-    __cilkrts_stack_frame sf;
-    __cilkrts_enter_frame(&sf);
-
-    // cilk_spawn cilk_for_loop_64(body, data, end, grain, inclusive);
-    if(!__cilk_prepare_spawn(&sf)) {
-        cilk_for_loop_helper_64(body, data, end, grain, inclusive, &sf);
-    }
-
-    // remainder is the continuation
-    body(data, count - rem, count);
-
-    // cilk_sync
-    __cilk_sync_nothrow(&sf);
-    __cilk_parent_epilogue(&sf);
+    cilk_for_loop_64(body, data, q + (r + inclusive > 0), count, grain, inclusive);
 }
 
 /**
@@ -199,7 +181,7 @@ static void cilk_for_impl_64(__cilk_abi_f64_t body, void *data, uint64_t count, 
 
 // we cannot inline this function because of local variables
 static void __attribute__ ((noinline))
-__cilkrts_cilk_loop_helper32(void *data, __cilk_abi_f32_t body, unsigned int grainsize, int inclusive) {
+__cilkrts_cilk_loop_helper32(void *data, __cilk_abi_f32_t body, uint32_t count, unsigned int grainsize, int inclusive) {
     FORCE_VAR_SIZED_FRAME();
     // We are entered after the setjmp in cilk_for_loop_*, so this is the loop frame
     // we are resumed in; it does not change while we run.
@@ -215,14 +197,14 @@ __cilkrts_cilk_loop_helper32(void *data, __cilk_abi_f32_t body, unsigned int gra
 
         do {
             CILK_ASSERT(i + grainsize == parent->start * grainsize);
-            body(data, i, i + grainsize - inclusive);
+            body(data, i, chunk_hi32(i, count, grainsize, inclusive));
             status = __cilkrts_loop_frame_next(&inner_lf, parent);
             i += grainsize;
         } while (status == SUCCESS_ITERATION);
     }
 
     if (status == SUCCESS_LAST_ITERATION) {
-        body(data, i, i + grainsize - inclusive);
+        body(data, i, chunk_hi32(i, count, grainsize, inclusive));
     }
 
     // local loop frame might have been modified if we have a nested loop inside loop body
@@ -235,7 +217,7 @@ __cilkrts_cilk_loop_helper32(void *data, __cilk_abi_f32_t body, unsigned int gra
         __cilk_helper_epilogue(&inner_lf.sf, &parent->sf, /* spawner */ false);
 }
 
-static void cilk_for_loop_32(__cilk_abi_f32_t body, void *data, uint32_t end, unsigned int grain, int inclusive) {
+static void cilk_for_loop_32(__cilk_abi_f32_t body, void *data, uint32_t end, uint32_t count, unsigned int grain, int inclusive) {
     FORCE_VAR_SIZED_FRAME();
     __cilkrts_loop_frame lf;
     __cilkrts_enter_loop_frame(&lf, 0, end);
@@ -245,7 +227,7 @@ static void cilk_for_loop_32(__cilk_abi_f32_t body, void *data, uint32_t end, un
     // Contains the setjmp. We continue to the loop helper in both setjmp cases.
     __cilk_prepare_spawn(&lf.sf);
 
-    __cilkrts_cilk_loop_helper32(data, body, grain, inclusive);
+    __cilkrts_cilk_loop_helper32(data, body, count, grain, inclusive);
 
     CILK_ASSERT(local_lf()->start == local_lf()->end);
 
@@ -265,55 +247,25 @@ static void cilk_for_loop_32(__cilk_abi_f32_t body, void *data, uint32_t end, un
     CILK_ASSERT(__cilkrts_need_to_cilkify || local_lf() == &lf);
 }
 
-__attribute__((noinline))
-static void cilk_for_loop_helper_32(__cilk_abi_f32_t body, void *data, uint32_t end, unsigned int grain, int inclusive,
-                                         __cilkrts_stack_frame *parent) {
-    __cilkrts_stack_frame sf;
-    // the helper only calls cilk_for_loop, which sets up its own frame
-    __cilkrts_enter_frame_helper(&sf, parent, /* spawner */ false);
-    __cilkrts_detach(&sf, parent);
-    cilk_for_loop_32(body, data, end, grain, inclusive);
-    __cilk_helper_epilogue(&sf, parent, /* spawner */ false);
-}
-
-
 static void cilk_for_impl_32(__cilk_abi_f32_t body, void *data, uint32_t count, unsigned int grain, int inclusive) {
-    uint32_t end, rem;
+    // count = q * grain + r with r < grain. The loop has count + inclusive iterations, hence
+    // ceil((count + inclusive) / grain) = q + (r + inclusive > 0) chunks; computed this way because count + inclusive
+    // overflows for an inclusive loop up to the maximum value.
+    uint32_t q, r;
 
     if (grain == 1) {
-        end = count;
-        rem = 0;
+        q = count;
+        r = 0;
     } else if (((grain - 1) & grain) == 0) { // power of 2 grainsize
-        end = count >> __builtin_ctz(grain); // trailing zeroes intrinsic
-        rem = count & (grain - 1);
+        q = count >> __builtin_ctz(grain); // trailing zeroes intrinsic
+        r = count & (grain - 1);
     } else {
-        end = count / grain, rem = count % grain;
+        q = count / grain, r = count % grain;
     }
 
     // sanity check
-    CILK_ASSERT(end == count / grain);
-    CILK_ASSERT(rem == count % grain);
+    CILK_ASSERT(q == count / grain);
+    CILK_ASSERT(r == count % grain);
 
-    // if inclusive, remainder always contains at least an iteration
-    if (rem == 0 && !inclusive) {
-        // no remainder to spawn
-        return cilk_for_loop_32(body, data, end, grain, inclusive);
-    }
-
-    // spawn the body, continue with the remainder
-    FORCE_VAR_SIZED_FRAME();
-    __cilkrts_stack_frame sf;
-    __cilkrts_enter_frame(&sf);
-
-    // cilk_spawn cilk_for_loop_32(body, data, end, grain, inclusive);
-    if(!__cilk_prepare_spawn(&sf)) {
-        cilk_for_loop_helper_32(body, data, end, grain, inclusive, &sf);
-    }
-
-    // remainder is the continuation
-    body(data, count - rem, count);
-
-    // cilk_sync
-    __cilk_sync_nothrow(&sf);
-    __cilk_parent_epilogue(&sf);
+    cilk_for_loop_32(body, data, q + (r + inclusive > 0), count, grain, inclusive);
 }
