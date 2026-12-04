@@ -121,6 +121,10 @@ struct __cilkrts_loop_frame {
     // The indices for our iterations
     uint64_t start;
     uint64_t end;
+
+    // Chunk size in iterations (lf-policy/stride-aligned): thieves split only at multiples of it, see
+    // split_loop_frame. Copied with the frame when it is cloned for a thief.
+    uint64_t grainsize;
 };
 
 struct __cilkrts_inner_loop_frame {

@@ -66,8 +66,10 @@ ATTR_POP_LF __cilkrts_iteration_return __cilkrts_loop_frame_next(__cilkrts_inner
 
 /* Chunking policy "stride" (lf-policy/stride): the loop frame's start and end count iterations, not chunks, and a
  * claim moves start by the grainsize. The last claim of a loop frame, the one that would move start past end, runs the
- * partial chunk [start, end) instead. A thief splits [start, end) at its midpoint in iterations (see split_loop_frame),
- * so each stolen piece ends with its own partial chunk. There is no separate remainder chunk.
+ * partial chunk [start, end) instead. A thief splits [start, end) at the chunk boundary at or below its midpoint (the
+ * loop frame stores the grainsize, see split_loop_frame), so every piece starts at a multiple of the grainsize and only
+ * the piece that ends at the loop's end has a partial chunk (lf-policy/stride-aligned). There is no separate remainder
+ * chunk.
  * Assumes start + grainsize does not overflow (iteration counts below 2^64 - 2^32).
  */
 
@@ -176,7 +178,7 @@ __cilkrts_cilk_loop_helper64(void *data, __cilk_abi_f64_t body, unsigned int gra
 static void cilk_for_loop_64(__cilk_abi_f64_t body, void *data, uint64_t end, unsigned int grain, int inclusive) {
     FORCE_VAR_SIZED_FRAME();
     __cilkrts_loop_frame lf;
-    __cilkrts_enter_loop_frame(&lf, 0, end);
+    __cilkrts_enter_loop_frame(&lf, 0, end, grain);
 
     // cilk_for(int i = low; i < high; ++i) {
 
@@ -250,7 +252,7 @@ __cilkrts_cilk_loop_helper32(void *data, __cilk_abi_f32_t body, unsigned int gra
 static void cilk_for_loop_32(__cilk_abi_f32_t body, void *data, uint64_t end, unsigned int grain, int inclusive) {
     FORCE_VAR_SIZED_FRAME();
     __cilkrts_loop_frame lf;
-    __cilkrts_enter_loop_frame(&lf, 0, end);
+    __cilkrts_enter_loop_frame(&lf, 0, end, grain);
 
     // cilk_for(int i = low; i < high; ++i) {
 

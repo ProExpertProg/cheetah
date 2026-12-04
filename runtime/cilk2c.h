@@ -148,7 +148,8 @@ typedef enum __cilkrts_iteration_return {
 } __cilkrts_iteration_return;
 
 CHEETAH_API void __cilkrts_enter_loop_frame(__cilkrts_loop_frame *lf,
-                                            uint64_t start, uint64_t end);
+                                            uint64_t start, uint64_t end,
+                                            uint64_t grainsize);
 CHEETAH_API void
 __cilkrts_enter_inner_loop_frame(__cilkrts_inner_loop_frame *lf,
                                  __cilkrts_loop_frame *parent);

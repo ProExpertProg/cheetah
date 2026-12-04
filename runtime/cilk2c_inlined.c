@@ -138,7 +138,7 @@ __cilkrts_enter_frame_helper(__cilkrts_stack_frame *sf,
 
 __attribute__((always_inline))
 void __cilkrts_enter_loop_frame(__cilkrts_loop_frame *lf, uint64_t start,
-                                uint64_t end) {
+                                uint64_t end, uint64_t grainsize) {
     // Needs to come before we look up the worker, as we might cilkify here.
     __cilkrts_enter_frame(&lf->sf);
 
@@ -151,6 +151,7 @@ void __cilkrts_enter_loop_frame(__cilkrts_loop_frame *lf, uint64_t start,
 
     lf->start = start;
     lf->end = end;
+    lf->grainsize = grainsize;
 
     // save so we can access it later when we're stackless
     w->local_loop_frame = lf;

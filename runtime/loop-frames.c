@@ -18,7 +18,15 @@ split_loop_frame(__cilkrts_stack_frame *frame_to_steal, __cilkrts_worker *w, __c
         cilkrts_alert(LOOP | ALERT_STEAL, "(split_loop_frame) Splitting frame %p [%lu:%lu] on victim %d in two (new_lf=%p)!", (void *)lf, start, lf->end, lf->sf.fh->worker->self, (void *)new_lf);
         CILK_ASSERT(new_lf->end == lf->end);
 
-        uint64_t mid = (start + lf->end) / 2;
+        // Split at a chunk boundary (lf-policy/stride-aligned): every piece starts at a multiple of the grainsize (the
+        // owner's start only moves by whole chunks), so only the piece that ends at the loop's end has a partial
+        // chunk. While start <= end, the boundary at or below the midpoint is at least start, as start is a multiple of
+        // the grainsize (if it equals start, the thief takes all remaining chunks). The owner moves start before it
+        // checks end, so start can be past end: then mid < start and the check below fails the split, as for an
+        // unaligned midpoint. (Clamping mid up to start there would move end past the loop's real end.)
+        // Rounded down to a multiple of the grainsize with a mask when it is a power of 2 (no division).
+        uint64_t mid = (start + lf->end) / 2, g = lf->grainsize;
+        mid = (g & (g - 1)) == 0 ? mid & ~(g - 1) : mid / g * g;
         new_lf->start = mid;
         __atomic_store_n(&lf->end, mid, __ATOMIC_SEQ_CST);
 
