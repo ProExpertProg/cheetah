@@ -109,12 +109,22 @@ loop_frame_next_chunk(__cilkrts_inner_loop_frame *lf, __cilkrts_loop_frame *pLoo
     uint64_t next = start + grainsize;
     __atomic_store_n(&pLoopFrame->start, next, __ATOMIC_SEQ_CST);
 
-    if (__builtin_expect(next > __atomic_load_n(&pLoopFrame->end, __ATOMIC_SEQ_CST), 0)) {
+    // (B) next == end: [start, next) is the last chunk; return SUCCESS_LAST_ITERATION without the lock, so that the caller
+    // does not call us once more just to fail. Safe without the lock: end is only above its value when a thief's split
+    // fails, which needs the thief to read start > its midpoint, impossible for a midpoint of next (start never exceeds
+    // next). A partial chunk (next > end) still needs the lock: then start is above end, and a thief that read it can
+    // set end tentatively above the loop's real end.
+    uint64_t end = __atomic_load_n(&pLoopFrame->end, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(next >= end, 0)) {
+        if (next == end) {
+            *lo = start, *hi = next;
+            return SUCCESS_LAST_ITERATION;
+        }
         ReadyDeque *deques = w->g->deques;
         worker_id self = w->self;
         deque_lock_self(deques, self);
         // exclusive access now: a thief splits only while holding our deque lock
-        uint64_t end = pLoopFrame->end;
+        end = pLoopFrame->end;
         if (next > end) {
             if (start < end) { // the partial chunk [start, end) is left: take it, it is the last one
                 pLoopFrame->start = end;
@@ -127,6 +137,9 @@ loop_frame_next_chunk(__cilkrts_inner_loop_frame *lf, __cilkrts_loop_frame *pLoo
             return FAIL_ITERATION;
         }
         deque_unlock_self(deques, self);
+        // end can be back above next: a thief's failed split restores the end it had lowered tentatively
+        *lo = start, *hi = next;
+        return next == end ? SUCCESS_LAST_ITERATION : SUCCESS_ITERATION;
     }
 
     *lo = start, *hi = next;
