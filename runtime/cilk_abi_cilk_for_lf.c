@@ -45,18 +45,23 @@ ATTR_POP_LF __cilkrts_iteration_return __cilkrts_loop_frame_next(__cilkrts_inner
     start++;
     __atomic_store_n(&pLoopFrame->start, start, __ATOMIC_SEQ_CST);
 
-    if (__builtin_expect(start > __atomic_load_n(&pLoopFrame->end, __ATOMIC_SEQ_CST), 0)) {
+    // (A) start == end means we may hold the last chunk: decide under the lock, and return SUCCESS_LAST_ITERATION so that
+    // the caller does not call us once more just to fail.
+    uint64_t end = __atomic_load_n(&pLoopFrame->end, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(start >= end, 0)) {
         ReadyDeque *deques = w->g->deques;
         worker_id self = w->self;
         deque_lock_self(deques, self);
         // no need for a fence because we now have exclusive access
-        // also, the lock already fenced (it should have??)
-        if (start > __atomic_load_n(&pLoopFrame->end, __ATOMIC_SEQ_CST)) {
+        end = __atomic_load_n(&pLoopFrame->end, __ATOMIC_SEQ_CST);
+        if (start > end) {
             pLoopFrame->start--;
             deque_unlock_self(deques, self);
             return FAIL_ITERATION;
         }
         deque_unlock_self(deques, self);
+        // end can be back above start: a thief's failed split restores the end it had lowered tentatively
+        return start == end ? SUCCESS_LAST_ITERATION : SUCCESS_ITERATION;
     }
 
     // TODO perhaps the optimization if LF is left empty
