@@ -131,8 +131,13 @@ loop_frame_next_chunk(__cilkrts_inner_loop_frame *lf, __cilkrts_loop_frame *pLoo
         }
         deque_unlock_self(deques, self);
         // end can be back above next: a thief's failed split restores the end it had lowered tentatively
-        *lo = start, *hi = next;
-        return next == end ? SUCCESS_LAST_ITERATION : SUCCESS_ITERATION;
+        if (next == end) {
+            *lo = start, *hi = next;
+            return SUCCESS_LAST_ITERATION;
+        }
+        // next < end: fall through to the common return. Every path that continues the loop then returns the constant
+        // SUCCESS_ITERATION, so the caller's loop test folds into the next/end compare once this is inlined; a computed
+        // status here leaves a test of the status register on the fast path.
     }
 
     *lo = start, *hi = next;
