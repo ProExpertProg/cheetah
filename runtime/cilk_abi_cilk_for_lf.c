@@ -64,7 +64,11 @@ ATTR_POP_LF __cilkrts_iteration_return __cilkrts_loop_frame_next(__cilkrts_inner
         }
         deque_unlock_self(deques, self);
         // end can be back above start: a thief's failed split restores the end it had lowered tentatively
-        return start == end ? SUCCESS_LAST_ITERATION : SUCCESS_ITERATION;
+        if (start == end)
+            return SUCCESS_LAST_ITERATION;
+        // start < end: fall through to the common return. Every path that continues the loop then returns the constant
+        // SUCCESS_ITERATION, so the caller's loop test folds into the start/end compare once this is inlined; a computed
+        // status here leaves a test of the status register on the fast path.
     }
 
     // TODO perhaps the optimization if LF is left empty
